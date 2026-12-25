@@ -21,3 +21,4 @@ jobs:
           start=$(date +%s)
           node kanon/scripts/lane-gate.mjs
           echo "PROBE $(grep member= "$GITHUB_OUTPUT") in $(($(date +%s)-start))s"
+# p-overseer 1
