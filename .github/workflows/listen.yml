@@ -1,0 +1,19 @@
+name: Listen
+run-name: Listen to ${{ github.event.workflow_run.display_title }} (${{ github.event.workflow_run.conclusion }})
+on:
+  workflow_run:
+    workflows: [Doorbell]
+    types: [completed]
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+jobs:
+  look:
+    env: { GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}", SHA: "${{ github.event.workflow_run.head_sha }}" }
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "PROBE event $(jq -c '.workflow_run|{event,conclusion,title:.display_title,actor:.actor.login,prs:[.pull_requests[].number]}' "$GITHUB_EVENT_PATH")"
+          gh api "repos/$R/commits/$SHA/pulls" --jq '.[]|"PROBE pull #\(.number) \(.state) draft=\(.draft) labels=\([.labels[].name]) milestone=\(.milestone.title)"'
+          for n in $(gh api "repos/$R/commits/$SHA/pulls" --jq '.[].number'); do gh api "repos/$R/issues/$n/events" --jq '"PROBE acts \([.[]|select(.event|test("^(labeled|milestoned|ready_for_review)$"))|"\(.event) \(.label.name // .milestone.title // "") by \(.actor.login)"])"'; done

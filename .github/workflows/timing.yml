@@ -1,0 +1,17 @@
+name: Timing
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  look:
+    env: { GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}" }
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for i in 1 2 3; do
+            a=$(gh api "repos/$R/activity?ref=refs/heads/main&per_page=20" --jq ".[]|select(.after==\"$GITHUB_SHA\")|.activity_type+\" \"+.timestamp")
+            p=$(gh api "repos/$R/commits/$GITHUB_SHA/pulls" --jq '.[]|"#\(.number) merged_at=\(.merged_at) is_msha=\(.merge_commit_sha==env.GITHUB_SHA)"')
+            echo "PROBE $(date -u +%T) activity=[$a] pulls=[$p]"; sleep 1
+          done

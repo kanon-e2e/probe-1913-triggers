@@ -1,0 +1,10 @@
+name: Control target
+on:
+  pull_request_target:
+    types: [labeled, closed]
+permissions: {}
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"

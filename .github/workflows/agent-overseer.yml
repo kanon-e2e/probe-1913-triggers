@@ -1,0 +1,23 @@
+name: Overseer (Overseer)
+on:
+  workflow_run:
+    workflows: [Overseer trigger]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: event
+        run: echo "PROBE event $(jq -c '.workflow_run|{event,conclusion,head_branch,sha:.head_sha[0:8],actor:.actor.login}' "$GITHUB_EVENT_PATH")"
+      - name: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LANE_GATE_WORKFLOW_RUN: merge
+        run: |
+          start=$(date +%s)
+          node kanon/scripts/lane-gate.mjs
+          echo "PROBE $(grep member= "$GITHUB_OUTPUT") in $(($(date +%s)-start))s"

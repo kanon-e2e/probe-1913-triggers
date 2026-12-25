@@ -1,0 +1,12 @@
+name: Doorbell
+run-name: Doorbell ${{ github.event.action }}
+on:
+  pull_request:
+    types: [opened, labeled, ready_for_review, milestoned]
+permissions: {}
+jobs:
+  ring:
+    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'review:')
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
