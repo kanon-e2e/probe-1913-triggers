@@ -1,0 +1,16 @@
+name: Oidc
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+permissions:
+  id-token: write
+jobs:
+  claims:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          t=$(curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=probe" | jq -r .value)
+          echo "::add-mask::$t"
+          echo "PROBE $(node -e 'const c=JSON.parse(Buffer.from(process.argv[1].split(".")[1],"base64url"));console.log(JSON.stringify({sub:c.sub,ref:c.ref,event_name:c.event_name}))' "$t")"
