@@ -1,0 +1,169 @@
+# Building block 1 of 4 of an agent lane: SET UP (RA-2666).
+#
+# The spine (`.github/workflows/agent-lane.yml`) is built from three composite actions —
+# this one, `agent-run` and `agent-finish`, which calls the fourth, `agent-classify` — so a lane whose own steps must sit BETWEEN
+# the spine's stages (a gate before the agent, a record after it, in the same workspace)
+# can use the same blocks directly instead of hand-copying the spine. A reusable workflow
+# owns its whole job and takes no steps from its caller; composite actions are the form
+# for steps interleaved inside one job. When a lane uses the reusable spine and when it
+# uses the blocks directly is recorded in the reference adopter's pipeline doc, §6.
+#
+# WHAT THIS BLOCK DOES NOT DO. The App-token mint and the checkout are the lane's first
+# two steps, not this block's, and the project-setup hook runs between them and this.
+# That order was forced while the blocks were `uses: ./…` references, which resolve
+# against the CHECKED-OUT workspace. Since RA-2697 no lane calls them by `./`: inside Kanon
+# they are `$/actions/<block>`, GitHub's self-reference, and an adopter's lane names them as
+# `yedeya-labs/kanon/actions/<block>@vX.Y.Z`. Either resolves to Kanon at the commit the
+# lane pinned, downloaded into the runner's action cache before the first step, so it
+# needs no checkout and is never read from the workspace — and Kanon's smoke workflow runs
+# a changed block through `$/` on its own PR. The
+# order stays as it is because P3 of Kanon's plan changes no lane's steps; the hook, which
+# is the project's code, is still a `./` reference read from the checkout.
+#
+# NOTHING SPECIFIC TO THIS PROJECT LIVES HERE (RA-2694). The App-slug assertion, the
+# toolchain and its cache, and the install were this block's until the project-setup hook
+# (`.github/actions/project-setup`) took them, with every other project literal the lanes
+# carried. A lane runs the hook after its checkout and before this block, so the push
+# probe below now follows the install; it still runs before a single turn is paid for.
+#
+# `shell: bash -e {0}` ON EVERY STEP, and that is fidelity, not style. A composite `run`
+# step must name its shell, and `bash` would mean `bash --noprofile --norc -eo pipefail`
+# — adding `pipefail` these steps never ran under. `bash -e {0}` is exactly what a
+# workflow `run:` with no `shell:` gets, which is what these steps were before the split.
+#
+# INPUTS ARE STRINGS. A composite action has no boolean type: a switch arrives as
+# 'true' / 'false', and a bare `if: inputs.push-probe` would be TRUE for 'false'. So every
+# switch below compares against 'true'.
+name: Agent lane — set up
+description: >-
+  After the lane has minted its App token, checked out and run the project-setup hook,
+  make the agent's commits the App's, signed off by the delegate, and optionally prove the
+  App can push.
+
+inputs:
+  node:
+    description: >-
+      The Node this action runs its scripts on, by absolute path: the kanon step's `node`
+      output (`actions/kanon-path`), from a caller whose job ran the project-setup hook first,
+      which may put another Node first on the PATH (kanon#1676). Defaults to `node` from the PATH.
+    required: false
+    default: node
+  arm:
+    description: Human name for this arm, used in the error messages.
+    required: true
+  app-slug:
+    description: The minted App's slug (actions/create-github-app-token's `app-slug` output).
+    required: true
+  push-probe:
+    description: >-
+      'true' proves the App can push (`git push --dry-run`) before a single turn is paid
+      for. Must follow the App-token checkout, whose persisted credential it pushes with.
+    required: false
+    default: "false"
+  role:
+    description: >-
+      The role the agent speaks as (plan 0005 §3.3): `Implementer`, `Reviewer`, `Lead`, …
+      Required when `app-slug` names an App: since L4 the Author's and the Judge's roles each
+      share their App's slug (`K-LAYOUT-6`), so the slug never says which role (kanon#1725).
+      A lane that calls this block before its App token exists (the review lane) passes it
+      too. Empty, with no `app-slug` or `github-actions`, the agent speaks as no role.
+    required: false
+    default: ""
+  github-token:
+    description: >-
+      A token that can read the App's bot account and the default branch's
+      `docs/qa/sign-off-delegation.md`. The lanes pass the minted App token; the workflow
+      token is enough for a public repository, or a caller that grants `contents: read`.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  kanon-error:
+    description: >-
+      `push_probe_denied` when the push probe failed: a code from Kanon's error list for the
+      telemetry row (plan 0002 §2.6). Empty otherwise.
+    value: ${{ steps.push-probe.outputs.kanon-error }}
+
+runs:
+  using: composite
+  steps:
+    # WHO THE AGENT SPEAKS AS (plan 0005 §3.3, step L3). The role, its persona and the header
+    # line every post opens with, written to `$GITHUB_ENV` for the steps after this one:
+    # `agent-commits.sh` authors the agent's commits as the App's bot account, never the persona
+    # (`K-AGENT-1`), and `agent-run` asks the agent to open every post with the header and its role marker. A
+    # role that can't be resolved FAILS this step by name (kanon#336): since L4 every reader
+    # requires the marker, so that run's posts would read as no role's and stall in silence. A
+    # run with no role and no App slug (or `github-actions`) posts as no App and passes. Script
+    # beside this block, read from the action cache, never the workspace.
+    - name: Say who the agent speaks as
+      shell: bash -e {0}
+      env:
+        ROLE: ${{ inputs.role }}
+        APP_SLUG: ${{ inputs.app-slug }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        KANON_NODE: ${{ inputs.node }}
+      run: |
+        "$KANON_NODE" "$GITHUB_ACTION_PATH/persona.mjs"
+
+    # KANON'S DEFAULTS FOR WHAT THE PROJECT LEAVES OUT (plan 0005 §5.2, `K-LAYOUT-17`): a playbook
+    # the project keeps none of is Kanon's baseline for the role, copied into place for the agent
+    # and kept out of its commits; an omitted stack-document section means none. Each default is
+    # one line in the summary. Before the agent, and after any restore of the default branch's
+    # `docs/qa/` (the review lane's), so the project's own copy always wins.
+    - name: Take Kanon's defaults for omitted declarations
+      shell: bash -e {0}
+      run: bash "$GITHUB_ACTION_PATH/declaration-defaults.sh"
+
+    # THE AGENT'S COMMITS PASS THE ADOPTER'S `dco` CHECK (K-AGENT-44, kanon#234): authored as
+    # the minted App, and signed off by the person the default branch's delegation record
+    # names. On every lane, because which lanes commit is the lane's business, not this block's,
+    # and a lane that makes no commit loses nothing. The script's header says how, and why the
+    # project's own git hooks still run. Skipped when no App was minted yet: the review lane
+    # calls this block before its token exists (RA-1542), and its agent commits nothing.
+    - name: Commit as the App, signed off by the delegate
+      if: inputs.app-slug != ''
+      shell: bash -e {0}
+      env:
+        APP_SLUG: ${{ inputs.app-slug }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        # The script resolves the sign-off on Kanon's Node (kanon#1676).
+        KANON_NODE: ${{ inputs.node }}
+      run: DCO_MJS="$GITHUB_ACTION_PATH/../dco/dco.mjs" bash "$GITHUB_ACTION_PATH/agent-commits.sh"
+
+    # PROBE THE CAPABILITY, DO NOT ASK THE API ABOUT IT (RA-951, moved into the spine by
+    # RA-2609 from `agent-lead.yml`, which is still the lane the probe was written for).
+    #
+    # The first version read `/installation/repositories` -> `.permissions`, which is the
+    # COLLABORATOR set (admin/maintain/push/triage/pull) and never contains `contents` or
+    # `pull_requests` — so it failed closed on every dispatch and the lane could not
+    # reach the agent at all. `git push --dry-run` is a real test rather than a claim:
+    # pushing negotiates over `receive-pack`, which requires write, so a missing grant
+    # 403s here — in seconds, after the App-token checkout and before any reasoning is
+    # paid for. It creates nothing.
+    #
+    # `pull_requests: write` cannot be probed without creating a PR, so it is NOT
+    # checked here and the run verifies it by doing it: if that grant is missing, the
+    # branch will have been pushed and the PR will not exist, which is recoverable by
+    # opening it by hand.
+    #
+    # IN THE AGENT'S OWN JOB, NOT A JOB BEFORE IT, because a red probe must stay a red run
+    # of that job: `agent-finish` then explains it (`not-reached`) and the cost row is
+    # still written, exactly as when the probe was a step of the lane's own job.
+    - name: "Probe that the App can push (contents: write)"
+      id: push-probe
+      if: inputs.push-probe == 'true'
+      shell: bash -e {0}
+      # No `GH_TOKEN`: `git push` authenticates with the credential checkout persisted,
+      # which is why this step must follow the App-token checkout, not what env says.
+      env:
+        MINTED_SLUG: ${{ inputs.app-slug }}
+        ARM: ${{ inputs.arm }}
+      run: |
+        set -uo pipefail
+        if ! git push --dry-run origin "HEAD:refs/heads/${MINTED_SLUG}-permission-probe" 2>/tmp/push.err; then
+          echo "::error title=agent-lane::$MINTED_SLUG cannot push. The $ARM needs Contents: Read & write and Pull requests: Read & write on the App, AND the installation re-authorized to accept them — a permission change does not take effect until it is accepted. Kanon's apps-check workflow compares the installation's permissions with the App's (Kanon's docs/apps.md, \"Checking the installations later\")."
+          sed -n '1,5p' /tmp/push.err
+          echo "kanon-error=push_probe_denied" >> "$GITHUB_OUTPUT"
+          exit 1
+        fi
+        echo "push capability confirmed (dry run — nothing was created)"

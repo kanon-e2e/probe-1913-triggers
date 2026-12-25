@@ -1,0 +1,52 @@
+{
+  "$comment": "The GitHub App permissions of each agent role, in the keys and values of GitHub's App manifest (`default_permissions`). The roles table in 03-agents.md is the rule; this file is its machine-readable twin, read by `kanon apps` to build each App's manifest, and tests/unit/agent-permissions.test.ts fails when the two disagree (K-PRIN-2). Each role holds its row of the roles table plus Metadata: read, which K-ADOPT-8 adds to every App. Change the table and this file in the same commit.",
+  "roles": {
+    "explorer": {
+      "role": "Explorer",
+      "permissions": { "contents": "read", "issues": "write", "pull_requests": "read", "metadata": "read" }
+    },
+    "implementer": {
+      "role": "Implementer",
+      "permissions": { "contents": "write", "issues": "write", "pull_requests": "write", "workflows": "write", "actions": "read", "metadata": "read" }
+    },
+    "reviewer": {
+      "role": "Reviewer",
+      "permissions": { "contents": "write", "issues": "write", "pull_requests": "write", "checks": "read", "statuses": "read", "actions": "read", "metadata": "read" }
+    },
+    "merger": {
+      "role": "Merger",
+      "permissions": { "contents": "write", "issues": "write", "pull_requests": "write", "actions": "write", "checks": "read", "statuses": "read", "metadata": "read" }
+    },
+    "lead": {
+      "role": "Lead",
+      "permissions": { "contents": "write", "issues": "write", "pull_requests": "write", "actions": "read", "metadata": "read" }
+    },
+    "overseer": {
+      "role": "Overseer",
+      "permissions": { "contents": "read", "issues": "write", "pull_requests": "read", "actions": "read", "metadata": "read" }
+    }
+  },
+  "$apps": "The three GitHub Apps of ADR 0013, as chapter 03's Apps table groups the roles. Each App holds the union of its roles' rows of the roles table plus Metadata: read, and any permission in `broadened`, which K-AGENT-3 records with its reason. A role named here may be any row of the roles table, so the Releaser, which is not an agent, belongs to its own App.",
+  "apps": {
+    "author": {
+      "app": "Author",
+      "roles": ["implementer", "lead", "explorer", "overseer"],
+      "permissions": { "contents": "write", "issues": "write", "pull_requests": "write", "workflows": "write", "actions": "read", "statuses": "write", "metadata": "read" },
+      "broadened": {
+        "statuses": "write",
+        "$why": "For the kanon/role: implementer commit status only: a fixed step of the Implementer's lanes mints a token narrowed to Commit statuses write after the agent has finished, and no agent's token holds it (ADR 0013, decision 3)."
+      }
+    },
+    "judge": {
+      "app": "Judge",
+      "roles": ["reviewer", "merger"],
+      "permissions": { "contents": "write", "issues": "write", "pull_requests": "write", "actions": "write", "checks": "read", "statuses": "read", "metadata": "read" }
+    },
+    "releaser": {
+      "app": "Releaser",
+      "optional": true,
+      "roles": ["releaser"],
+      "permissions": { "contents": "write", "pull_requests": "write", "metadata": "read" }
+    }
+  }
+}

@@ -1,0 +1,412 @@
+# Record one agent run's cost, turns and token usage (RA-1485).
+#
+# Drops in after any `anthropics/claude-code-action` step:
+#
+#   - uses: $/actions/agent-telemetry   # the self-reference (RA-2697), never `./`
+#     if: always()                      # a failed agent run is the one you most want measured
+#     with:
+#       agent: reviewer
+#       execution_file: ${{ steps.agent.outputs.execution_file }}
+#       claude_args: ${{ ... the same block passed to the action ... }}
+#       pr_number: ${{ env.PR_NUMBER }}
+#
+# THIS ACTION WRITES NOTHING TO THE STORE (RA-1514). It summarizes the run and uploads
+# the row as an artifact; `agent-telemetry-collect.yml` is the single credentialed
+# writer of `COST#` rows. An earlier version of this action pushed to the store itself,
+# from the arms that already held the QA OIDC role; RA-1514 moved every write to the
+# collector. Nothing in this file describes that design any more — this note exists so
+# the change is legible, not to correct text still present.
+#
+# NEVER FAILS THE CALLER, and the swallow is NOT here (RA-1553). An observer that reddens
+# a good agent run is worse than no observer — the reference adopter's observability doc (§8) records that
+# as a decision, and on `agent-review` (~140 runs/day) it is the most expensive place in
+# the repo for a false red.
+#
+# The two SCRIPT steps below swallow their own errors. `actions/upload-artifact` cannot,
+# and whether a composite action's step may even carry `continue-on-error` was not
+# something this repo had exercised — the class of unverified construct that took the
+# pipeline down for 75 minutes in RA-1540. So the swallow lives on each CALLER's
+# telemetry step as `continue-on-error: true`, which is where the contract is stated
+# anyway: never fail the CALLER. SINCE RA-2666 ONE CALLER IS ITSELF A COMPOSITE ACTION,
+# `agent-finish`, and its telemetry step's flag is load-bearing: the action metadata
+# schema allows `continue-on-error` on a composite step and the runner applies it
+# (`ApplyContinueOnError` in its CompositeActionHandler). The spine also sets the flag on
+# its call to `agent-finish`, so the placement this header trusts still holds one level up.
+#
+# `tests/unit/agent-telemetry.test.ts` fails if a caller drops it.
+# NO `${{ }}` EXPRESSIONS ANYWHERE IN THIS FILE THAT NAME `vars` OR `secrets` (RA-1540).
+#
+# Neither context exists inside a composite action — only the calling workflow can read
+# them, which is exactly why the three qa_* values arrive here as INPUTS. That part was
+# right. What was not: GitHub validates `${{ }}` inside `description:` and inside message
+# strings too, so DOCUMENTING the call by writing an expression around vars.QA_DYNAMO_TABLE
+# in prose failed template validation for the whole file.
+#
+# The blast radius is why this warrants a comment rather than a memory: the telemetry step
+# is `if: always()` by design, so a file that cannot LOAD reds every agent job in the repo —
+# including runs whose agent finished cleanly, which then post no verdict. That is what
+# happened for ~30 minutes after RA-1507 merged.
+#
+# `tests/unit/agent-telemetry.test.ts` now fails on any such expression.
+name: Agent telemetry
+description: Normalize a claude-code-action execution file into a telemetry row, summarize it, and upload it for the collector to store.
+
+inputs:
+  node:
+    description: >-
+      The Node this action runs its scripts on, by absolute path: the kanon step's `node`
+      output (`actions/kanon-path`), from a caller whose job ran the project-setup hook first,
+      which may put another Node first on the PATH (kanon#1676). Defaults to `node` from the PATH.
+    required: false
+    default: node
+  agent:
+    description: Which agent this run was (reviewer, implementer, explorer, …). Names the row.
+    required: true
+  execution_file:
+    description: The claude-code-action step's `execution_file` output.
+    required: false
+    default: ""
+  claude_args:
+    description: >-
+      The same `claude_args` block passed to the agent step. The ONLY source for
+      the effort level and the config fingerprint — nothing in the execution file
+      reports which effort a run used, and an unset --effort (inheriting xhigh) is
+      itself the measurement RA-780 needs.
+    required: false
+    default: ""
+  pr_number:
+    description: >-
+      PR under review, when there is one. Its diff size is read here and stored as the
+      denominator. On a revise lane, the row also records the open items the Reviewer's
+      latest changes-request on it declares, `review_open_items` (#173).
+    required: false
+    default: ""
+  issue_number:
+    description: >-
+      The issue this run was dispatched for, on the `issues`-triggered lanes
+      (`agent-implement`, `agent-triage`). Stored so a run can be tied back to the
+      work it was spent on — `pr_number` cannot stand in, because those lanes have
+      no PR. The dispatch sweep reads it to avoid charging a re-dispatch attempt to
+      a run that never reached the model (RA-1517). Set, the row also records the
+      issue's size and the lines this run committed (RA-2137), and the number of
+      acceptance criteria the issue states, `issue_ac_count` (#173).
+    required: false
+    default: ""
+  outcome_label:
+    description: >-
+      The agent's OWN result, in its own vocabulary — the reviewer's verdict
+      (APPROVE / REQUEST_CHANGES), the explorer's clean/dirty, the audit's
+      complete/partial. Pass what the calling job already computed; do not
+      re-derive it here, where a failed read would record "no result".
+    required: false
+    default: ""
+  artifacts_filed:
+    description: >-
+      Issues or findings this run produced — or, on the triage arm, the `agent:triage`
+      PRs it opened (RA-1627), where a bail is a measured 0. The other half of the
+      quality signal.
+    required: false
+    default: ""
+  severities:
+    description: >-
+      Compact severity tally for what was filed, e.g. `critical:0,high:1,medium:2`.
+      The column that makes a cost saving falsifiable: spend down with high-severity
+      recall down is a regression, and no cost metric can show that on its own.
+    required: false
+    default: ""
+  lane:
+    description: >-
+      Kanon's lane name for this run (`review`, `implement`, `lead-split`, …; the list is
+      `LANES` in `schema.mjs`). Set, the action also writes the version-2 row (plan 0002 §2)
+      and uploads it as a second artifact, `kanon-telemetry-<lane>-<run id>-<attempt>`. Empty
+      writes only the version-1 row, as before.
+    required: false
+    default: ""
+  tag:
+    description: >-
+      `run` for a real run (the default), `smoke` for a smoke workflow's row, `test` for a
+      check run against the store itself (plan 0002 §2.4). Every read and aggregate filters
+      on `run`.
+    required: false
+    default: run
+  stages:
+    description: >-
+      The lane's stages IN THE ORDER IT RUNS THEM, as `stage=conclusion` pairs separated by
+      spaces: `token`, `checkout`, `hook`, `setup`, `agent` and `finish`, each a step's
+      `conclusion`. The row's `failed_stage` is the first that ended the run (plan 0002 §2.6).
+      Conclusions, not outcomes: a step the lane runs on past (`continue-on-error`) concludes
+      `success` and so is never blamed. Conclusions only, never a step's name or log, so a hook
+      failure is recorded as `hook` and nothing else.
+    required: false
+    default: ""
+  kanon_error:
+    description: >-
+      A code from Kanon's own error list (`KANON_ERRORS` in `schema.mjs`), when one of
+      Kanon's steps failed and said why. Empty when nothing of Kanon's failed.
+    required: false
+    default: ""
+  job_status:
+    description: The lane's `job.status` when telemetry runs (`success`, `failure` or `cancelled`).
+    required: false
+    default: ""
+  agent_outcome:
+    description: >-
+      The agent step's `outcome`, for a lane that runs it `continue-on-error`: its conclusion is
+      `success` even when the action failed it, so a run the action failed past its turn cap is
+      recorded as a cap hit only through this (kanon#1014). It says only whether the step failed,
+      never which stage ended the run, so it is not a stage. Empty for a lane whose agent step
+      can fail, where the `agent` stage says it.
+    required: false
+    default: ""
+  job_started_at:
+    description: When the lane's job started (UTC, ISO 8601), for `timed_out`.
+    required: false
+    default: ""
+  timeout_minutes:
+    description: The lane job's `timeout-minutes`, for `timed_out`.
+    required: false
+    default: ""
+  prompt_cache_ttl:
+    description: >-
+      The prompt-cache TTL the run was pinned at, as `agent-run`'s `prompt-cache-ttl` output says
+      it: `5m`, `1h` or `default`. Recorded as `prompt_cache_ttl` on the version-2 row, run row
+      version 3 (#546); empty, or any other value, records nothing.
+    required: false
+    default: ""
+  auth:
+    description: >-
+      Which Claude credential the run ran on, as `agent-run`'s `auth` output says it:
+      `subscription` or `api-key` (plan 0009 §12). Recorded as the row's `auth`, a version-2 field;
+      empty, or any other value, records nothing. A name, never anything the secret holds.
+    required: false
+    default: ""
+  retention_days:
+    description: >-
+      How long the version-1 (`agent-telemetry-*`) artifact survives for the collector to find it. The
+      collector sweeps a 90-minute window hourly, so this only has to outlast a
+      collector outage; the default is generous on purpose and costs nothing
+      measurable at ~2 KB per run.
+    required: false
+    default: "7"
+
+runs:
+  using: composite
+  steps:
+    # The denominator. A cost without a diff size cannot be compared to another
+    # cost — a 1,000-line review costing more than a 20-line one is not a finding.
+    # Read with the DEFAULT token: this needs no App identity, and a failure here
+    # must degrade the row rather than fail the job.
+    - name: Read the reviewed diff's size
+      id: diff
+      if: inputs.pr_number != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ inputs.pr_number }}
+      run: |
+        # `gh` prints its error BODY to stdout, so a 403 arrives as a non-empty
+        # string that passes an emptiness test. Keep the exit status and let the
+        # numeric guard hold — an absent size is recorded as null, never as 0,
+        # because "unknown diff" and "empty diff" normalise differently.
+        if OUT="$(gh pr view "$PR" --repo "$REPO" --json additions,deletions,changedFiles 2>/dev/null)"; then
+          for f in additions deletions changedFiles; do
+            v="$(printf '%s' "$OUT" | jq -r --arg f "$f" '.[$f] // empty')"
+            case "$v" in ''|*[!0-9]*) v="" ;; esac
+            echo "$f=$v" >> "$GITHUB_OUTPUT"
+          done
+        else
+          echo "::notice title=agent-telemetry::could not read PR #$PR's diff size; the row records it as unknown"
+          printf 'additions=\ndeletions=\nchangedFiles=\n' >> "$GITHUB_OUTPUT"
+        fi
+
+    # THE ISSUE-SIDE SIZE (RA-2137) — what the issue-triggered arms were ASKED to do, as a
+    # candidate size control for arms that have no PR and so no diff size. Only on a row
+    # that names an issue; the normalizer measures the body, this step only fetches it.
+    #
+    # THE EVENT PAYLOAD FIRST, `gh issue view` SECOND, and the order is not a preference.
+    # (1) The payload is the body AT DISPATCH — the request as it stood before a token was
+    # spent — where a read at telemetry time sees any edit made during the run. (2) The
+    # default token cannot read issues on the lanes that carry `issue_number`: they grant
+    # `contents: read` alone and this repo is private, so the API read 403s there. The
+    # dispatch sweep re-dispatches by re-adding the label, so every sweep- or label-started
+    # run is an `issues` event carrying the body; the API read is for a manual
+    # `workflow_dispatch`, and succeeds only where a caller grants `issues: read`. A failed
+    # read leaves the size ABSENT — "unknown request" and "empty request" are different.
+    - name: Read the issue's size
+      id: issue
+      if: inputs.issue_number != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        ISSUE: ${{ inputs.issue_number }}
+      run: |
+        f="$RUNNER_TEMP/agent-telemetry-issue-body.txt"
+        rm -f "$f"
+        case "$ISSUE" in ''|*[!0-9]*) echo "::notice title=agent-telemetry::issue_number '$ISSUE' is not a number; the row records no issue size"; exit 0 ;; esac
+        if [ -f "${GITHUB_EVENT_PATH:-}" ] \
+           && jq -e --argjson n "$ISSUE" '.issue.number == $n' "$GITHUB_EVENT_PATH" >/dev/null 2>&1; then
+          jq -j '.issue.body // ""' "$GITHUB_EVENT_PATH" > "$f"
+          echo "source=event" >> "$GITHUB_OUTPUT"
+        elif OUT="$(gh issue view "$ISSUE" --repo "$REPO" --json body 2>/dev/null)" \
+             && printf '%s' "$OUT" | jq -e 'has("body")' >/dev/null 2>&1; then
+          printf '%s' "$OUT" | jq -j '.body // ""' > "$f"
+          echo "source=api" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice title=agent-telemetry::could not read issue #$ISSUE's body; the row records its size as unknown"
+          exit 0
+        fi
+        echo "body_file=$f" >> "$GITHUB_OUTPUT"
+
+    # THE REVIEW A REVISE RUN ANSWERS (#173): its open-items count is the one turn signal the
+    # measurement found on a revise run, so a revise lane's row records it, `review_open_items`
+    # (run row version 4). Only on a revise lane (`implement-revise`, `lead-revise`) that names
+    # its pull request; the normalizer reads the count, and only from a body that opens with the
+    # Reviewer's role marker, so this step only fetches the body.
+    #
+    # THE EVENT PAYLOAD FIRST, `gh pr view` SECOND, as for the issue above. A `pull_request_review`
+    # event's changes-request is the review the run was started for. A label re-delivery or a
+    # dispatch carries none, so the latest changes-request on the pull request is read instead,
+    # with the default token, as the diff size is. A failed read, or no changes-request, leaves
+    # the count ABSENT: "unknown" and "no open items" are different.
+    - name: Read the revised review
+      id: review
+      if: inputs.pr_number != '' && endsWith(inputs.lane, '-revise')
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ inputs.pr_number }}
+      run: |
+        f="$RUNNER_TEMP/agent-telemetry-review-body.txt"
+        rm -f "$f"
+        case "$PR" in ''|*[!0-9]*) echo "::notice title=agent-telemetry::pr_number '$PR' is not a number; the row records no open items"; exit 0 ;; esac
+        if [ -f "${GITHUB_EVENT_PATH:-}" ] \
+           && jq -e --argjson n "$PR" '.pull_request.number == $n and ((.review.state // "") | ascii_downcase) == "changes_requested"' "$GITHUB_EVENT_PATH" >/dev/null 2>&1; then
+          jq -j '.review.body // ""' "$GITHUB_EVENT_PATH" > "$f"
+          echo "source=event" >> "$GITHUB_OUTPUT"
+        elif OUT="$(gh pr view "$PR" --repo "$REPO" --json reviews 2>/dev/null)" \
+             && printf '%s' "$OUT" | jq -e '.reviews | type == "array"' >/dev/null 2>&1; then
+          # The latest changes-request by submission time; none leaves the count absent.
+          if ! printf '%s' "$OUT" | jq -e '[.reviews[] | select(.state == "CHANGES_REQUESTED")] | length > 0' >/dev/null 2>&1; then
+            echo "::notice title=agent-telemetry::no changes-request on PR #$PR; the row records no open items"
+            exit 0
+          fi
+          printf '%s' "$OUT" | jq -j '[.reviews[] | select(.state == "CHANGES_REQUESTED")] | sort_by(.submittedAt) | last | .body // ""' > "$f"
+          echo "source=api" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice title=agent-telemetry::could not read PR #$PR's reviews; the row records its open items as unknown"
+          exit 0
+        fi
+        echo "body_file=$f" >> "$GITHUB_OUTPUT"
+
+    - name: Normalize and summarize
+      id: row
+      shell: bash
+      env:
+        KANON_NODE: ${{ inputs.node }}
+        TELEMETRY_PR: ${{ inputs.pr_number }}
+        TELEMETRY_ADDITIONS: ${{ steps.diff.outputs.additions }}
+        TELEMETRY_DELETIONS: ${{ steps.diff.outputs.deletions }}
+        TELEMETRY_CHANGED_FILES: ${{ steps.diff.outputs.changedFiles }}
+        TELEMETRY_CLAUDE_ARGS: ${{ inputs.claude_args }}
+        TELEMETRY_ISSUE_NUMBER: ${{ inputs.issue_number }}
+        TELEMETRY_ISSUE_BODY_FILE: ${{ steps.issue.outputs.body_file }}
+        TELEMETRY_REVIEW_BODY_FILE: ${{ steps.review.outputs.body_file }}
+        # The run's own diff (RA-2137), measured from the checkout's reflog — an OUTCOME,
+        # never a size control; see `producedLines` in the normalizer. Issue arms only.
+        TELEMETRY_MEASURE_PRODUCED: ${{ inputs.issue_number != '' && '1' || '' }}
+        TELEMETRY_OUTCOME_LABEL: ${{ inputs.outcome_label }}
+        TELEMETRY_ARTIFACTS_FILED: ${{ inputs.artifacts_filed }}
+        TELEMETRY_SEVERITIES: ${{ inputs.severities }}
+        # The version-2 row's inputs (plan 0002 §2). The Kanon release the caller pinned is
+        # `github.action_ref` for a call at a release, and the job's workflow ref for a lane's
+        # `$/` call, whose `action_ref` is the commit it resolved to (kanon#454, `kanonVersion`);
+        # an untagged ref records `dev`.
+        TELEMETRY_LANE: ${{ inputs.lane }}
+        TELEMETRY_TAG: ${{ inputs.tag }}
+        TELEMETRY_KANON_REF: ${{ github.action_ref }}
+        TELEMETRY_KANON_WORKFLOW_REF: ${{ job.workflow_ref }}
+        TELEMETRY_KANON_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        TELEMETRY_STAGES: ${{ inputs.stages }}
+        TELEMETRY_KANON_ERROR: ${{ inputs.kanon_error }}
+        TELEMETRY_JOB_STATUS: ${{ inputs.job_status }}
+        TELEMETRY_AGENT_OUTCOME: ${{ inputs.agent_outcome }}
+        TELEMETRY_JOB_STARTED_AT: ${{ inputs.job_started_at }}
+        TELEMETRY_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+        TELEMETRY_PROMPT_CACHE_TTL: ${{ inputs.prompt_cache_ttl }}
+        TELEMETRY_AUTH: ${{ inputs.auth }}
+        # The check run `agent-run`'s install marker must name to count (kanon#1499).
+        KANON_JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
+      run: |
+        rm -f kanon-telemetry.json
+        "$KANON_NODE" "${{ github.action_path }}/agent-telemetry.mjs" \
+          --agent "${{ inputs.agent }}" \
+          --execution-file "${{ inputs.execution_file }}" \
+          --out qa-agent-telemetry.json \
+          --out-v2 kanon-telemetry.json \
+          || echo "::warning title=agent-telemetry::the normalizer itself failed; this run records as not-reached"
+        if [ -f qa-agent-telemetry.json ]; then
+          echo "written=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "written=false" >> "$GITHUB_OUTPUT"
+        fi
+        # The version-2 row exists only when the lane named itself and the row validated.
+        if [ -f kanon-telemetry.json ]; then
+          echo "v2=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "v2=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    # UPLOAD, DO NOT PUSH (RA-1514). The first version of this action pushed to the
+    # L1 store directly, which meant only jobs holding AWS credentials could record a
+    # row — and `agent-review`, ~80% of fleet spend, was on the wrong side of that.
+    #
+    # Granting the other ten `environment: qa` + `id-token: write` was the obvious
+    # alternative and is the worse one: the QA CI role's trust is scoped to the SUBJECT
+    # `repo:<owner>/<repo>:environment:qa` (in the adopter's infrastructure code), so the grant
+    # is not "may write telemetry" but "may assume the QA CI role" — with no per-workflow
+    # narrowing available. Combined with RA-1520 (`agent-review` executes PR-authored
+    # code from `.github/scripts/**`, which is outside the base pin), that would put a
+    # permanent store inside a PR-authored script's blast radius.
+    #
+    # So every arm uploads an artifact and NONE needs credentials for telemetry;
+    # `agent-telemetry-collect.yml` is the single writer of `COST#` rows, on the default
+    # branch, with no PR-authored code in it.
+    #
+    # Stated precisely, because the looser version was wrong: three arms (explore,
+    # code-audit, overseer) still hold `id-token: write` + `environment: qa` for reasons
+    # that predate telemetry — the first two push their own REPORTS, the third READS the
+    # store. What changed is that telemetry stopped being a reason to grant it, so the
+    # other ten never gain it.
+    - name: Upload the telemetry row for the collector
+      if: steps.row.outputs.written == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        # The collector matches on this prefix. Run id AND attempt: a re-run is a
+        # different run of the same agent and must not overwrite the first one's
+        # artifact before it has been collected.
+        name: agent-telemetry-${{ inputs.agent }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: qa-agent-telemetry.json
+        retention-days: ${{ inputs.retention_days }}
+        if-no-files-found: error
+
+    # THE VERSION-2 ROW, IN A SECOND ARTIFACT (plan 0002 §8, S1). A prefix the existing
+    # collector never matches: it takes `agent-telemetry-*` only, so this artifact can't change
+    # what it pushes. The version-1 artifact above is unchanged until the collector moves into
+    # Kanon (S7).
+    #
+    # KEPT 90 DAYS, NOT `retention_days` (plan 0002 S1a, decision 16). A lane's version-2 rows
+    # wait in its run artifacts until the store imports them (S8), which can be months after
+    # the lane started writing them, and no lane passes `retention_days`. So the number is fixed
+    # rather than an input (ADR 0002): a row is a few KB, and 90 is GitHub's ceiling for a
+    # public repository. The version-1 artifact above keeps the input's 7.
+    - name: Upload the version-2 telemetry row
+      if: steps.row.outputs.v2 == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: kanon-telemetry-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: kanon-telemetry.json
+        retention-days: 90
+        if-no-files-found: error

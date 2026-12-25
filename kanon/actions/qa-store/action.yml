@@ -1,0 +1,257 @@
+# One QA store operation, in a store job of its own (plan 0004 §3.2, step P9; `K-OBS-17`).
+#
+#   store:
+#     runs-on: ubuntu-latest
+#     permissions:                    # no environment: it would replace the ref in the OIDC subject
+#       contents: read                # the checkout below
+#       id-token: write               # the hook's credentials; a store job holds this for the hook
+#     steps:
+#       - uses: $/actions/qa-store
+#         id: store
+#         with:
+#           operation: export
+#           kind: overseer
+#
+# THE HOOK IS THE ADOPTER'S, READ FROM THE CHECKOUT THIS BLOCK MAKES. `qa-store.mjs` holds the
+# contract: the five operations, the files each reads or writes, and what each does when the
+# repository has no hook. The checkout is the commit the run is for (`github.sha`), without
+# persisted credentials, because the hook is the only thing this job runs from the workspace.
+# The store-coupled lanes run on a schedule or a dispatch, so that is the default branch or a
+# branch a writer chose; the store's role trusts only the default branch's ref (decision 9,
+# `docs/qa-store.md`), so a dispatch from any other branch never reaches the store at all.
+#
+# A WRITE FAILS THE JOB; A READ IS DEGRADED. The hook runs in one of two steps: `put` and
+# `record-skip` in a step whose failure fails the job (that red run is the page, `K-OBS-6`),
+# and `last-green`, `export` and `cost-rows` in a step with `continue-on-error`, whose failure
+# the finish step reports as `state: degraded` and turns into the lane's fail-open answer.
+#
+# `put` READS ITS REPORT FROM OUTSIDE THE WORKSPACE. The checkout cleans the workspace, so a
+# lane downloads the report it puts into `runner.temp` and passes that path as `report`.
+#
+# `export` UPLOADS WHAT THE AGENT MAY READ, KEPT ONE DAY. The agent job downloads the artifact
+# named by `artifact-name`; a job of its own deletes it with `operation: delete-export`, the
+# one operation that runs no hook and needs no `id-token`, only `actions: write`.
+#
+# A RE-RUN OF THE AGENT JOB ALONE HAS NO EXPORT (kanon#224). "Re-run failed jobs" reuses the
+# export job's outputs, and the earlier attempt's delete job has already deleted the artifact
+# they name. So the agent job runs only when the export's `attempt` is the run's, and the
+# delete job, given that attempt and the agent job's result, turns the re-run red and says
+# "Re-run all jobs". `tests/unit/helpers/store-jobs.ts` holds a lane to that wiring.
+#
+# NO `vars` OR `secrets` HERE: neither exists inside a composite action. So the lane's store step
+# hands this block the store's coordinates as `secrets` (kanon#433): one line of JSON it builds
+# from the two secrets its caller maps by name, `QA_STORE_ROLE_ARN` and `QA_STORE_BUCKET`
+# (`K-AGENT-47`), never the whole `secrets` context, which would hand the hook the lane's App key.
+# They are secrets because both name the adopter's cloud account (the bucket's name carries it),
+# and the runner masks a secret's value wherever a log prints it: in the store step's `with:`,
+# which GitHub prints before this block runs, and in every step after. This block hands
+# `secrets` to the hook unchanged; the hook reads one with `fromJSON(inputs.secrets || '{}').<NAME>`.
+#
+# THE ACCOUNT ID IS MASKED ON ITS OWN, FIRST (kanon#488). The runner masks each secret as a whole
+# value, but an AWS error names the account in other strings: `User: arn:aws:sts::<account>:
+# assumed-role/<role>/<session> is not authorized to perform: dynamodb:PutItem on resource:
+# arn:aws:dynamodb:<region>:<account>:table/<table>`. So this block's first step registers every
+# twelve-digit run in the store's secrets (the role ARN's account, and the bucket's, as the
+# template names it) with `::add-mask::`, and every later line of the job, the hook's and the AWS
+# CLI's errors among them, shows `***` in its place. It is here, not only in the hook, because
+# every adopter's store job runs this block, whatever its hook does.
+#
+# NO `variables` (kanon#479). Through v0.34.1 this block also took `toJSON(vars)` and handed it to
+# the hook, so a hook could read its coordinates from repository variables. Nothing masks a
+# variable, so every store step's log printed every repository variable, the store's role ARN and
+# any other ARN among them (kanon#433). The block now takes no variables at all, and no Kanon lane
+# hands one any whole-`vars` expression (`tests/unit/vars-wholesale-guard.test.ts`). A hook that
+# still declares a `variables` input gets an empty one; a hook that reads its coordinates there
+# reaches no store, so a read is `degraded` and a write fails its job (`kanon doctor` says how to
+# move: `secret.missing`, docs/qa-store.md "Move the coordinates to secrets"). A hook that
+# declares no `secrets` input gets a warning for the undeclared input.
+name: Kanon QA store
+description: Runs one operation of the QA store contract through the adopter's store hook (.github/actions/qa-store), or says the store is absent and does nothing.
+author: yedeya-labs
+
+inputs:
+  operation:
+    description: "`last-green`, `record-skip`, `put`, `export` or `cost-rows`; or `delete-export` to delete an export's artifact."
+    required: true
+  kind:
+    description: "`put`: `explorer` or `audit`. `export`: `audit` or `overseer`. `cost-rows`: the telemetry agent whose rows it reads."
+    required: false
+    default: ""
+  secrets:
+    description: "The store's secrets as JSON, `QA_STORE_ROLE_ARN` and `QA_STORE_BUCKET`, built by the lane from the secrets its caller maps, handed to the hook unchanged (kanon#433). Not used by `delete-export`."
+    required: false
+    default: ""
+  report:
+    description: "`put`: the report file, outside the workspace (the checkout cleans it)."
+    required: false
+    default: ""
+  commit:
+    description: "`record-skip`: the commit that was skipped, a full SHA."
+    required: false
+    default: ""
+  trigger:
+    description: "`record-skip`: the event that skipped it."
+    required: false
+    default: schedule
+  tier:
+    description: "`record-skip`: the tier that was skipped."
+    required: false
+    default: all
+  reason:
+    description: "`record-skip`: why."
+    required: false
+    default: unchanged-commit
+  from:
+    description: "`export` and `cost-rows`: the window's start, a store stamp (`20260904T120245Z`), exclusive."
+    required: false
+    default: ""
+  to:
+    description: "`cost-rows`: the window's end, a store stamp, inclusive. Empty is now."
+    required: false
+    default: ""
+  days:
+    description: "`export` and `cost-rows`: the window in days, when `from` is empty. An export's default is 30."
+    required: false
+    default: ""
+  artifact-id:
+    description: "`delete-export`: the export job's `artifact-id` output."
+    required: false
+    default: ""
+  export-attempt:
+    description: "`delete-export`: the export job's `attempt` output."
+    required: false
+    default: ""
+  agent-result:
+    description: "`delete-export`: the agent job's result, `needs.<agent>.result`."
+    required: false
+    default: ""
+  artifact-kind:
+    description: "`delete-export`: what the artifact holds, for what the delete says: `export` (the QA store's export, the default) or `telemetry` (the Overseer's telemetry reports, kanon#499)."
+    required: false
+    default: export
+
+outputs:
+  present:
+    description: "'true' when the repository has a store hook."
+    value: ${{ steps.prepare.outputs.present }}
+  state:
+    description: "`ok`, `absent` (no hook) or `degraded` (a read failed, or returned something malformed)."
+    value: ${{ steps.finish.outputs.state }}
+  commit:
+    description: "`last-green`: the newest green full sweep's commit, or empty."
+    value: ${{ steps.finish.outputs.commit }}
+  rows:
+    description: "`cost-rows`: the answer, `{rows, error}`, as one line of JSON, for a reader in another job. Its `error` is set when the store is absent or the read degraded."
+    value: ${{ steps.finish.outputs.rows }}
+  dir:
+    description: "The job's store directory; `cost-rows.json` is in it. No Kanon lane reads it: it stays for a caller's later step in the same job, which reads the answer whole (kanon#342)."
+    value: ${{ steps.prepare.outputs.dir }}
+  artifact-name:
+    description: "`export`: the artifact the agent job downloads."
+    value: ${{ format('kanon-qa-store-export-{0}-{1}', github.run_id, github.run_attempt) }}
+  artifact-id:
+    description: "`export`: the artifact's id, for `delete-export`."
+    value: ${{ steps.upload.outputs.artifact-id }}
+  attempt:
+    description: "The run attempt this operation ran in. `export`: the agent job runs only when it equals `github.run_attempt` (kanon#224)."
+    value: ${{ github.run_attempt }}
+
+runs:
+  using: composite
+  steps:
+    # First, before any step that can reach AWS: an AWS error names the account in ARNs that are
+    # not the secrets the runner masks whole (kanon#488).
+    - name: Mask the store's account id
+      if: inputs.operation != 'delete-export'
+      shell: bash
+      env:
+        STORE_SECRETS: ${{ inputs.secrets }}
+      run: node "$GITHUB_ACTION_PATH/qa-store.mjs" mask
+
+    - name: Check out the store hook
+      if: inputs.operation != 'delete-export'
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Prepare the store operation
+      id: prepare
+      if: inputs.operation != 'delete-export'
+      shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        KIND: ${{ inputs.kind }}
+        REPORT: ${{ inputs.report }}
+        COMMIT: ${{ inputs.commit }}
+        TRIGGER: ${{ inputs.trigger }}
+        TIER: ${{ inputs.tier }}
+        REASON: ${{ inputs.reason }}
+        FROM: ${{ inputs.from }}
+        TO: ${{ inputs.to }}
+        DAYS: ${{ inputs.days }}
+        WORKSPACE: ${{ github.workspace }}
+      run: node "$GITHUB_ACTION_PATH/qa-store.mjs" prepare
+
+    # A write: its failure fails the job.
+    - name: Write through the store hook
+      if: steps.prepare.outputs.present == 'true' && (inputs.operation == 'put' || inputs.operation == 'record-skip')
+      uses: ./.github/actions/qa-store
+      with:
+        operation: ${{ inputs.operation }}
+        kind: ${{ inputs.kind }}
+        dir: ${{ steps.prepare.outputs.dir }}
+        from: ${{ steps.prepare.outputs.from }}
+        to: ${{ steps.prepare.outputs.to }}
+        secrets: ${{ inputs.secrets }}
+
+    # A read: its failure is `degraded`, which the finish step turns into the fail-open answer.
+    - name: Read through the store hook
+      id: read
+      if: steps.prepare.outputs.present == 'true' && (inputs.operation == 'last-green' || inputs.operation == 'export' || inputs.operation == 'cost-rows')
+      continue-on-error: true
+      uses: ./.github/actions/qa-store
+      with:
+        operation: ${{ inputs.operation }}
+        kind: ${{ inputs.kind }}
+        dir: ${{ steps.prepare.outputs.dir }}
+        from: ${{ steps.prepare.outputs.from }}
+        to: ${{ steps.prepare.outputs.to }}
+        secrets: ${{ inputs.secrets }}
+
+    - name: Read what the store hook wrote
+      id: finish
+      if: inputs.operation != 'delete-export'
+      shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        KIND: ${{ inputs.kind }}
+        DIR: ${{ steps.prepare.outputs.dir }}
+        PRESENT: ${{ steps.prepare.outputs.present }}
+        # `outcome`, not `conclusion`: `continue-on-error` turns a failure's conclusion into success.
+        HOOK_OUTCOME: ${{ steps.read.outcome }}
+      run: node "$GITHUB_ACTION_PATH/qa-store.mjs" finish
+
+    - name: Upload the export for the agent job
+      id: upload
+      if: inputs.operation == 'export'
+      uses: actions/upload-artifact@v7
+      with:
+        name: kanon-qa-store-export-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ steps.prepare.outputs.dir }}/export
+        retention-days: 1
+        if-no-files-found: error
+
+    # The export holds the adopter's QA data, which anyone who can read the repository could
+    # download while it exists. A delete that fails turns the run red (§3.2).
+    - name: Delete the export
+      if: inputs.operation == 'delete-export'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+        EXPORT_ATTEMPT: ${{ inputs.export-attempt }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        AGENT_RESULT: ${{ inputs.agent-result }}
+        ARTIFACT_KIND: ${{ inputs.artifact-kind }}
+      run: node "$GITHUB_ACTION_PATH/qa-store.mjs" delete-export
