@@ -1,0 +1,61 @@
+name: Perms
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+permissions: {}
+jobs:
+  contents-only:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env: { GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}", LANE_GATE_WORKFLOW_RUN: merge }
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          SHA="${{ github.event.workflow_run.head_sha }}"
+          t() { if o=$(gh api "$2" --jq "$3" 2>&1); then echo "PROBE contents-only $1: ok $o"; else echo "PROBE contents-only $1: FAILED $(echo "$o" | tail -1)"; fi; }
+          t visibility "repos/$R" .visibility
+          t activity "repos/$R/activity?ref=refs/heads/main&per_page=5" length
+          t commit "repos/$R/git/commits/$SHA" '.parents|length'
+          t pull "repos/$R/pulls/1" .merged_by.login
+          t commit-pulls "repos/$R/commits/$SHA/pulls" '[.[].number]'
+          node kanon/scripts/lane-gate.mjs || echo "PROBE contents-only gate exited $?"
+          echo "PROBE contents-only gate $(grep member= "$GITHUB_OUTPUT")"
+  with-pulls:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    env: { GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}", LANE_GATE_WORKFLOW_RUN: merge }
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          SHA="${{ github.event.workflow_run.head_sha }}"
+          t() { if o=$(gh api "$2" --jq "$3" 2>&1); then echo "PROBE with-pulls $1: ok $o"; else echo "PROBE with-pulls $1: FAILED $(echo "$o" | tail -1)"; fi; }
+          t visibility "repos/$R" .visibility
+          t activity "repos/$R/activity?ref=refs/heads/main&per_page=5" length
+          t commit "repos/$R/git/commits/$SHA" '.parents|length'
+          t pull "repos/$R/pulls/1" .merged_by.login
+          t commit-pulls "repos/$R/commits/$SHA/pulls" '[.[].number]'
+          node kanon/scripts/lane-gate.mjs || echo "PROBE with-pulls gate exited $?"
+          echo "PROBE with-pulls gate $(grep member= "$GITHUB_OUTPUT")"
+  with-issues:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    env: { GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}", LANE_GATE_WORKFLOW_RUN: merge }
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          SHA="${{ github.event.workflow_run.head_sha }}"
+          t() { if o=$(gh api "$2" --jq "$3" 2>&1); then echo "PROBE with-issues $1: ok $o"; else echo "PROBE with-issues $1: FAILED $(echo "$o" | tail -1)"; fi; }
+          t visibility "repos/$R" .visibility
+          t activity "repos/$R/activity?ref=refs/heads/main&per_page=5" length
+          t commit "repos/$R/git/commits/$SHA" '.parents|length'
+          t pull "repos/$R/pulls/1" .merged_by.login
+          t commit-pulls "repos/$R/commits/$SHA/pulls" '[.[].number]'
+          node kanon/scripts/lane-gate.mjs || echo "PROBE with-issues gate exited $?"
+          echo "PROBE with-issues gate $(grep member= "$GITHUB_OUTPUT")"
